@@ -1,0 +1,272 @@
+# ============================================
+# INSTALAÇÃO COMPLETA - ADB + WORKER
+# Cole tudo isso no terminal SSH da VM
+# ============================================
+
+# 1. Instala ADB
+echo "📦 Instalando ADB..."
+apt update && apt install -y adb android-tools-adb
+
+# 2. Instala Node.js 18 (se não tiver)
+echo "📦 Verificando Node.js..."
+if ! command -v node &> /dev/null; then
+  curl -fsSL https://deb.nodesource.com/setup_18.x | bash -
+  apt install -y nodejs
+fi
+node --version
+
+# 3. Cria estrutura do worker
+echo "📁 Criando worker..."
+mkdir -p /opt/workers/device_001
+cd /opt/workers/device_001
+
+# 4. package.json
+cat > package.json << 'EOF'
+{
+  "name": "zap-worker",
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": { "start": "node worker.js" },
+  "dependencies": { "axios": "^1.6.7" }
+}
+EOF
+
+# 5. config.json (AJUSTE O IP DO SEU ANDROID!)
+cat > config.json << 'EOF'
+{
+  "device_id": "device_001",
+  "adb_device": "192.168.10.221:5555",
+  "dispatcher_url": "http://localhost:3000",
+  "poll_interval_ms": 1500,
+  "retry_max": 3
+}
+EOF
+
+# 6. worker.js
+cat > worker.js << 'WORKEREOF'
+import axios from "axios";
+import { exec } from "child_process";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, "config.json")));
+const { device_id, adb_device, dispatcher_url, poll_interval_ms, retry_max } = config;
+
+let busy = false;
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function log(emoji, msg) {
+  const ts = new Date().toISOString().substr(11, 8);
+  console.log(`[${ts}] ${emoji} ${msg}`);
+}
+
+async function pullTask() {
+  try {
+    const res = await axios.get(`${dispatcher_url}/task/${device_id}/next`, { timeout: 5000 });
+    if (res.data.success && res.data.task) return res.data.task;
+    return null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function reportSuccess(taskId, result = {}) {
+  try {
+    await axios.post(`${dispatcher_url}/task/${taskId}/complete`, { result }, { timeout: 5000 });
+    log("✅", `Task ${taskId.substr(0, 8)}... SUCESSO`);
+  } catch {}
+}
+
+async function reportFailure(taskId, error = {}, requeue = false) {
+  try {
+    await axios.post(`${dispatcher_url}/task/${taskId}/fail`, { error, requeue }, { timeout: 5000 });
+    log("❌", `Task ${taskId.substr(0, 8)}... FALHA`);
+  } catch {}
+}
+
+function runAdbCommand(command) {
+  return new Promise((resolve, reject) => {
+    exec(`adb -s ${adb_device} ${command}`, { timeout: 30000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(stderr || err.message));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+async function typeHumanized(text) {
+  const clean = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === " ") await runAdbCommand("shell input text %s");
+    else if (c === "\n") await runAdbCommand("shell input keyevent 66");
+    else {
+      const escaped = c.replace(/(['\"\\$\`])/g, "\\$1");
+      await runAdbCommand(`shell input text "${escaped}"`);
+    }
+    await sleep(Math.random() * 170 + 80);
+  }
+}
+
+async function sendMessage(phone, message) {
+  log("📱", `Enviando para ${phone}`);
+  
+  // Abre WhatsApp com o número
+  await runAdbCommand(`shell am start -a android.intent.action.VIEW -d "https://api.whatsapp.com/send?phone=${phone}" com.whatsapp`);
+  await sleep(3000);
+  
+  // Toca no campo de texto (AJUSTE AS COORDENADAS!)
+  await runAdbCommand("shell input tap 540 1800");
+  await sleep(500);
+  
+  // Digita humanizado
+  await typeHumanized(message);
+  await sleep(500);
+  
+  // Envia
+  await runAdbCommand("shell input keyevent 66");
+  await sleep(1000);
+  
+  log("✅", `Enviado para ${phone}`);
+  return { sent: true, phone, timestamp: new Date().toISOString() };
+}
+
+async function executeTask(task) {
+  const { action, payload } = task;
+  log("📥", `Executando: ${action}`);
+  
+  if (action === "send_message" || action === "send_text") {
+    return await sendMessage(payload.phone, payload.message || payload.text);
+  }
+  throw new Error(`Action desconhecida: ${action}`);
+}
+
+async function loop() {
+  if (busy) return;
+  const task = await pullTask();
+  if (!task) return;
+
+  busy = true;
+  let success = false, result = null, lastError = null;
+
+  for (let i = 1; i <= retry_max; i++) {
+    try {
+      log("🔄", `Tentativa ${i}/${retry_max}`);
+      result = await executeTask(task);
+      success = true;
+      break;
+    } catch (err) {
+      lastError = err;
+      log("⚠️", `Erro: ${err.message}`);
+      if (i < retry_max) await sleep(2000);
+    }
+  }
+
+  if (success) await reportSuccess(task.id, result);
+  else await reportFailure(task.id, { message: lastError?.message }, false);
+
+  busy = false;
+}
+
+// Inicialização
+console.log("");
+console.log("╔════════════════════════════════════════╗");
+console.log("║      🤖 ZAP WORKER - ADB WHATSAPP      ║");
+console.log("╠════════════════════════════════════════╣");
+console.log(`║  Device ID:    ${device_id.padEnd(23)} ║`);
+console.log(`║  ADB Device:   ${adb_device.padEnd(23)} ║`);
+console.log(`║  Dispatcher:   ${dispatcher_url.substring(0,23).padEnd(23)} ║`);
+console.log("╚════════════════════════════════════════╝");
+console.log("");
+
+// Verifica Dispatcher
+try {
+  await axios.get(`${dispatcher_url}/health`, { timeout: 5000 });
+  log("✅", "Conectado ao Dispatcher");
+} catch (err) {
+  log("❌", `Dispatcher offline: ${err.message}`);
+  process.exit(1);
+}
+
+// Verifica ADB
+try {
+  const devices = await runAdbCommand("devices");
+  if (devices.includes(adb_device)) {
+    log("✅", `ADB conectado: ${adb_device}`);
+  } else {
+    log("⚠️", `Device ${adb_device} não encontrado`);
+    log("📋", `Devices:\n${devices}`);
+  }
+} catch (err) {
+  log("⚠️", `ADB erro: ${err.message}`);
+}
+
+log("🟢", "Aguardando tasks...");
+console.log("");
+
+// Inicia polling
+setInterval(loop, poll_interval_ms);
+
+// Heartbeat
+setInterval(() => {
+  axios.get(`${dispatcher_url}/task/${device_id}/next`, { timeout: 3000 }).catch(() => {});
+}, 30000);
+WORKEREOF
+
+# 7. Instala dependências
+echo "📦 Instalando dependências Node..."
+npm install
+
+# 8. Cria script de inicialização
+cat > start.sh << 'EOF'
+#!/bin/bash
+cd /opt/workers/device_001
+nohup node worker.js > worker.log 2>&1 &
+echo $! > worker.pid
+echo "🟢 Worker iniciado! PID: $(cat worker.pid)"
+EOF
+chmod +x start.sh
+
+cat > stop.sh << 'EOF'
+#!/bin/bash
+if [ -f /opt/workers/device_001/worker.pid ]; then
+  kill $(cat /opt/workers/device_001/worker.pid) 2>/dev/null
+  rm /opt/workers/device_001/worker.pid
+  echo "🔴 Worker parado"
+else
+  echo "Worker não está rodando"
+fi
+EOF
+chmod +x stop.sh
+
+echo ""
+echo "✅ =========================================="
+echo "✅ INSTALAÇÃO COMPLETA!"
+echo "✅ =========================================="
+echo ""
+echo "📋 Próximos passos:"
+echo ""
+echo "1. Conecte seu Android via ADB:"
+echo "   adb connect 192.168.10.221:5555"
+echo ""
+echo "2. Verifique a conexão:"
+echo "   adb devices"
+echo ""
+echo "3. Edite o config.json se necessário:"
+echo "   nano /opt/workers/device_001/config.json"
+echo ""
+echo "4. Inicie o worker:"
+echo "   cd /opt/workers/device_001"
+echo "   npm start"
+echo ""
+echo "   Ou em background:"
+echo "   ./start.sh"
+echo ""
+echo "5. Ver logs:"
+echo "   tail -f /opt/workers/device_001/worker.log"
+echo ""
+

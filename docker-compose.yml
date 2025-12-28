@@ -1,0 +1,54 @@
+version: '3.8'
+
+services:
+  # Dispatcher - API principal
+  dispatcher:
+    build: .
+    container_name: adb-dispatcher
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+      - NODE_ENV=production
+    depends_on:
+      - redis
+    restart: unless-stopped
+    networks:
+      - adb-network
+
+  # Redis - Fila e estado
+  redis:
+    image: redis:7-alpine
+    container_name: adb-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    restart: unless-stopped
+    networks:
+      - adb-network
+
+  # Redis Commander - Interface web para visualizar Redis (opcional)
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: adb-redis-commander
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    ports:
+      - "8081:8081"
+    depends_on:
+      - redis
+    restart: unless-stopped
+    networks:
+      - adb-network
+
+networks:
+  adb-network:
+    driver: bridge
+
+volumes:
+  redis_data:
+

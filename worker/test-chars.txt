@@ -1,0 +1,76 @@
+# ===========================================
+# TESTE DE CARACTERES NO ADB
+# Cole esses comandos um por um no SSH da VM
+# O Android precisa estar com um campo de texto focado
+# ===========================================
+
+# 1. Conecta ao device
+adb connect 192.168.10.221:5555
+
+# 2. Abre o WhatsApp em uma conversa qualquer
+adb -s 192.168.10.221:5555 shell am start -a android.intent.action.VIEW -d "https://api.whatsapp.com/send?phone=5516974069851" com.whatsapp.w4b
+
+# Aguarda 3 segundos
+sleep 3
+
+# 3. Toca no campo de texto
+adb -s 192.168.10.221:5555 shell input tap 1345 1006
+sleep 1
+
+# ===========================================
+# TESTES DE CARACTERES
+# ===========================================
+
+# Teste letra normal
+adb -s 192.168.10.221:5555 shell input text a
+
+# Teste espaco
+adb -s 192.168.10.221:5555 shell input text %s
+
+# Teste interrogacao - METODO 1: percent encoding
+adb -s 192.168.10.221:5555 shell input text %3F
+
+# Se METODO 1 nao funcionar, tente METODO 2: escape com barra
+adb -s 192.168.10.221:5555 shell input text '\?'
+
+# Se METODO 2 nao funcionar, tente METODO 3: aspas duplas
+adb -s 192.168.10.221:5555 shell input text "?"
+
+# ===========================================
+# OUTROS CARACTERES ESPECIAIS
+# ===========================================
+
+# Exclamacao
+adb -s 192.168.10.221:5555 shell input text %21
+
+# Dois pontos
+adb -s 192.168.10.221:5555 shell input text %3A
+
+# Virgula
+adb -s 192.168.10.221:5555 shell input text ,
+
+# Ponto
+adb -s 192.168.10.221:5555 shell input text .
+
+# Arroba
+adb -s 192.168.10.221:5555 shell input text @
+
+# ===========================================
+# LIMPA O CAMPO (backspace varias vezes)
+# ===========================================
+adb -s 192.168.10.221:5555 shell input keyevent 67
+adb -s 192.168.10.221:5555 shell input keyevent 67
+adb -s 192.168.10.221:5555 shell input keyevent 67
+adb -s 192.168.10.221:5555 shell input keyevent 67
+adb -s 192.168.10.221:5555 shell input keyevent 67
+
+# ===========================================
+# RESULTADO ESPERADO
+# ===========================================
+# Voce deve ver aparecer no campo de texto:
+# a ?!:,.@
+#
+# Se a ? aparecer como outra letra, me diz qual
+# metodo funcionou (1, 2 ou 3) para eu ajustar
+# ===========================================
+

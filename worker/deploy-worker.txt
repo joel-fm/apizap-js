@@ -1,0 +1,213 @@
+mkdir -p /opt/workers/device_001 && cd /opt/workers/device_001 && cat > package.json << 'EOF'
+{
+  "name": "zap-worker",
+  "version": "1.0.0",
+  "description": "Worker ADB para WhatsApp",
+  "main": "worker.js",
+  "type": "module",
+  "scripts": {
+    "start": "node worker.js"
+  },
+  "dependencies": {
+    "axios": "^1.6.7"
+  }
+}
+EOF
+
+cat > config.json << 'EOF'
+{
+  "device_id": "device_001",
+  "adb_device": "192.168.10.221:5555",
+  "dispatcher_url": "http://192.168.10.61:3000",
+  "poll_interval_ms": 1500,
+  "retry_max": 3
+}
+EOF
+
+cat > worker.js << 'WORKEREOF'
+import axios from "axios";
+import { exec } from "child_process";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, "config.json")));
+const { device_id, adb_device, dispatcher_url, poll_interval_ms, retry_max } = config;
+
+let busy = false;
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function log(emoji, msg) {
+  const ts = new Date().toISOString().substr(11, 8);
+  console.log(`[${ts}] ${emoji} ${msg}`);
+}
+
+async function pullTask() {
+  try {
+    const res = await axios.get(`${dispatcher_url}/task/${device_id}/next`, { timeout: 5000 });
+    if (res.data.success && res.data.task) return res.data.task;
+    return null;
+  } catch (err) {
+    return null;
+  }
+}
+
+async function reportSuccess(taskId, result = {}) {
+  try {
+    await axios.post(`${dispatcher_url}/task/${taskId}/complete`, { result }, { timeout: 5000 });
+    log("✅", `Task ${taskId.substr(0, 8)}... SUCESSO`);
+  } catch {}
+}
+
+async function reportFailure(taskId, error = {}, requeue = false) {
+  try {
+    await axios.post(`${dispatcher_url}/task/${taskId}/fail`, { error, requeue }, { timeout: 5000 });
+    log("❌", `Task ${taskId.substr(0, 8)}... FALHA`);
+  } catch {}
+}
+
+function runAdbCommand(command) {
+  return new Promise((resolve, reject) => {
+    exec(`adb -s ${adb_device} ${command}`, { timeout: 30000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(stderr || err.message));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+async function typeHumanized(text) {
+  const clean = text.normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+  for (let i = 0; i < clean.length; i++) {
+    const c = clean[i];
+    if (c === " ") await runAdbCommand("shell input text %s");
+    else if (c === "\n") await runAdbCommand("shell input keyevent 66");
+    else await runAdbCommand(`shell input text "${c.replace(/(['"\\$\`])/g, "\\$1")}"`);
+    await sleep(Math.random() * 170 + 80);
+  }
+}
+
+async function sendMessage(phone, message) {
+  log("📱", `Enviando para ${phone}`);
+  await runAdbCommand(`shell am start -a android.intent.action.VIEW -d "https://api.whatsapp.com/send?phone=${phone}" com.whatsapp`);
+  await sleep(3000);
+  await runAdbCommand("shell input tap 540 1800");
+  await sleep(500);
+  await typeHumanized(message);
+  await sleep(500);
+  await runAdbCommand("shell input keyevent 66");
+  await sleep(1000);
+  log("✅", `Enviado para ${phone}`);
+  return { sent: true, phone, timestamp: new Date().toISOString() };
+}
+
+async function executeTask(task) {
+  const { action, payload } = task;
+  log("📥", `Executando: ${action}`);
+  if (action === "send_message" || action === "send_text") {
+    return await sendMessage(payload.phone, payload.message || payload.text);
+  }
+  throw new Error(`Action desconhecida: ${action}`);
+}
+
+async function loop() {
+  if (busy) return;
+  const task = await pullTask();
+  if (!task) return;
+
+  busy = true;
+  let success = false, result = null, lastError = null;
+
+  for (let i = 1; i <= retry_max; i++) {
+    try {
+      log("🔄", `Tentativa ${i}/${retry_max}`);
+      result = await executeTask(task);
+      success = true;
+      break;
+    } catch (err) {
+      lastError = err;
+      log("⚠️", `Erro: ${err.message}`);
+      if (i < retry_max) await sleep(2000);
+    }
+  }
+
+  if (success) await reportSuccess(task.id, result);
+  else await reportFailure(task.id, { message: lastError?.message }, false);
+
+  busy = false;
+}
+
+console.log("");
+console.log("╔════════════════════════════════════════╗");
+console.log("║      🤖 ZAP WORKER - ADB WHATSAPP      ║");
+console.log("╠════════════════════════════════════════╣");
+console.log(`║  Device ID:    ${device_id.padEnd(23)} ║`);
+console.log(`║  ADB Device:   ${adb_device.padEnd(23)} ║`);
+console.log("╚════════════════════════════════════════╝");
+console.log("");
+
+try {
+  await axios.get(`${dispatcher_url}/health`, { timeout: 5000 });
+  log("✅", "Conectado ao Dispatcher");
+} catch (err) {
+  log("❌", `Dispatcher offline: ${err.message}`);
+  process.exit(1);
+}
+
+try {
+  const devices = await runAdbCommand("devices");
+  if (devices.includes(adb_device)) log("✅", `ADB: ${adb_device}`);
+  else log("⚠️", `Device ${adb_device} não encontrado`);
+} catch (err) {
+  log("⚠️", `ADB erro: ${err.message}`);
+}
+
+log("🟢", "Aguardando tasks...");
+setInterval(loop, poll_interval_ms);
+setInterval(() => axios.get(`${dispatcher_url}/task/${device_id}/next`).catch(() => {}), 30000);
+WORKEREOF
+
+cat > adb_send.sh << 'ADBEOF'
+#!/bin/bash
+DEVICE="${ADB_DEVICE:-192.168.10.221:5555}"
+PHONE="$1"
+MSG="$2"
+DELAY_MIN=0.08
+DELAY_MAX=0.25
+
+digitar() {
+  TEXTO=$(echo "$1" | iconv -f UTF-8 -t ASCII//TRANSLIT 2>/dev/null || echo "$1")
+  for (( i=0; i<${#TEXTO}; i++ )); do
+    C="${TEXTO:$i:1}"
+    [ "$C" = " " ] && adb -s "$DEVICE" shell input text %s || adb -s "$DEVICE" shell input text "$C"
+    sleep $(awk -v a=$DELAY_MIN -v b=$DELAY_MAX 'BEGIN{srand();print a+rand()*(b-a)}')
+  done
+}
+
+adb -s "$DEVICE" shell am start -a android.intent.action.VIEW -d "https://api.whatsapp.com/send?phone=$PHONE" com.whatsapp
+sleep 3
+adb -s "$DEVICE" shell input tap 540 1800
+sleep 0.5
+digitar "$MSG"
+sleep 0.5
+adb -s "$DEVICE" shell input keyevent 66
+ADBEOF
+
+chmod +x adb_send.sh
+
+echo "📦 Instalando dependências..."
+npm install
+
+echo ""
+echo "✅ Worker instalado em /opt/workers/device_001"
+echo ""
+echo "Para iniciar:"
+echo "  cd /opt/workers/device_001"
+echo "  npm start"
+echo ""
+echo "Para rodar em background:"
+echo "  nohup npm start > worker.log 2>&1 &"
+

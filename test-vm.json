@@ -1,0 +1,9 @@
+{
+  "deviceId": "device_001",
+  "action": "send_message",
+  "payload": {
+    "phone": "5511999999999",
+    "message": "Teste na VM!"
+  }
+}
+

@@ -1,0 +1,8 @@
+{
+  "device_id": "device_001",
+  "adb_device": "192.168.10.221:5555",
+  "dispatcher_url": "http://192.168.10.61:3000",
+  "poll_interval_ms": 1500,
+  "retry_max": 3
+}
+

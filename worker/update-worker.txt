@@ -1,0 +1,486 @@
+# Para o worker atual
+pkill -f "node worker.js" 2>/dev/null
+cd /opt/workers/device_001
+
+# Atualiza o worker.js
+cat > worker.js << 'WORKEREOF'
+import axios from "axios";
+import { exec } from "child_process";
+import fs from "fs";
+import path from "path";
+import { fileURLToPath } from "url";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const config = JSON.parse(fs.readFileSync(path.join(__dirname, "config.json")));
+const { device_id, adb_device, dispatcher_url, poll_interval_ms, retry_max } = config;
+
+// =======================================================
+// APP PADRAO (se nao vier no payload)
+// =======================================================
+const DEFAULT_APP = "com.whatsapp.w4b";
+
+// =======================================================
+// VELOCIDADE PADRAO POR HORARIO
+// =======================================================
+function getDefaultSpeed() {
+  const hora = new Date().getHours();
+  if (hora >= 7 && hora <= 11) return { min: 60, max: 180 };
+  if (hora >= 12 && hora <= 17) return { min: 80, max: 250 };
+  if (hora >= 18 && hora <= 22) return { min: 120, max: 350 };
+  return { min: 180, max: 450 };
+}
+
+let busy = false;
+let currentTaskId = null;
+let shuttingDown = false;
+
+function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
+
+function log(emoji, msg) {
+  const ts = new Date().toISOString().substr(11, 8);
+  console.log("[" + ts + "] " + emoji + " " + msg);
+}
+
+function adb(cmd) {
+  return new Promise((resolve, reject) => {
+    exec("adb -s " + adb_device + " " + cmd, { timeout: 30000 }, (err, stdout, stderr) => {
+      if (err) return reject(new Error(stderr || err.message));
+      resolve(stdout.trim());
+    });
+  });
+}
+
+// =======================================================
+// COLETA INFO DO DEVICE
+// =======================================================
+async function getDeviceInfo() {
+  const info = {
+    battery: null,
+    batteryStatus: null,
+    network: null,
+    ip: null,
+    model: null,
+    android: null,
+    storage: null,
+    lastUpdate: new Date().toISOString()
+  };
+  
+  try {
+    // Bateria
+    const batteryOut = await adb("shell dumpsys battery");
+    const levelMatch = batteryOut.match(/level:\s*(\d+)/);
+    const statusMatch = batteryOut.match(/status:\s*(\d+)/);
+    if (levelMatch) info.battery = parseInt(levelMatch[1]);
+    if (statusMatch) {
+      const statusCode = parseInt(statusMatch[1]);
+      info.batteryStatus = statusCode === 2 ? "charging" : statusCode === 5 ? "full" : "discharging";
+    }
+  } catch {}
+  
+  try {
+    // Rede WiFi
+    const wifiOn = await adb("shell settings get global wifi_on");
+    info.network = wifiOn.trim() === "1" ? "wifi" : "mobile";
+  } catch {}
+  
+  try {
+    // IP
+    const ipOut = await adb("shell ip addr show wlan0");
+    const ipMatch = ipOut.match(/inet\s+(\d+\.\d+\.\d+\.\d+)/);
+    if (ipMatch) info.ip = ipMatch[1];
+  } catch {}
+  
+  try {
+    // Modelo
+    info.model = await adb("shell getprop ro.product.model");
+  } catch {}
+  
+  try {
+    // Android version
+    info.android = await adb("shell getprop ro.build.version.release");
+  } catch {}
+  
+  try {
+    // Storage
+    const dfOut = await adb("shell df /data | tail -1");
+    const dfMatch = dfOut.match(/(\d+)\s+(\d+)\s+(\d+)\s+(\d+)%/);
+    if (dfMatch) {
+      const usedGB = Math.round(parseInt(dfMatch[2]) / 1024 / 1024);
+      const totalGB = Math.round(parseInt(dfMatch[1]) / 1024 / 1024);
+      info.storage = { used: usedGB, total: totalGB, percent: parseInt(dfMatch[4]) };
+    }
+  } catch {}
+  
+  return info;
+}
+
+// =======================================================
+// HEARTBEAT COM INFO DO DEVICE
+// =======================================================
+async function sendHeartbeat() {
+  try {
+    const deviceInfo = await getDeviceInfo();
+    await axios.post(dispatcher_url + "/device/" + device_id + "/heartbeat", {
+      deviceInfo,
+      busy,
+      currentTaskId
+    }, { timeout: 5000 });
+  } catch {}
+}
+
+// =======================================================
+// COMUNICACAO COM DISPATCHER
+// =======================================================
+
+async function pullTask() {
+  try {
+    const res = await axios.get(dispatcher_url + "/task/" + device_id + "/next", { timeout: 5000 });
+    if (res.data.success && res.data.task) return res.data.task;
+    return null;
+  } catch { return null; }
+}
+
+async function reportSuccess(taskId, result = {}) {
+  try {
+    await axios.post(dispatcher_url + "/task/" + taskId + "/complete", { result }, { timeout: 5000 });
+    log("OK", "Task " + taskId.substr(0, 8) + "... SUCESSO");
+  } catch {}
+}
+
+async function reportFailure(taskId, error = {}, requeue = false) {
+  try {
+    await axios.post(dispatcher_url + "/task/" + taskId + "/fail", { error, requeue }, { timeout: 5000 });
+    log("X", "Task " + taskId.substr(0, 8) + "... FALHA");
+  } catch {}
+}
+
+// =======================================================
+// DIGITACAO VIA ADBKEYBOARD (SUPORTA EMOJI E UNICODE!)
+// =======================================================
+
+async function digitarCaractere(c) {
+  // Escapa aspas simples para o shell
+  const escaped = c.replace(/'/g, "'\\''");
+  
+  // Usa ADBKeyboard via broadcast
+  await adb("shell \"am broadcast -a ADB_INPUT_TEXT --es msg '" + escaped + "'\"");
+}
+
+async function digitarHumano(texto, speedConfig) {
+  const speed = speedConfig || getDefaultSpeed();
+  const delayMin = speed.min || 80;
+  const delayMax = speed.max || 250;
+  const erroChance = speed.errorChance || 6;
+  
+  log("TECLADO", "Velocidade: " + delayMin + "-" + delayMax + "ms, erro: " + erroChance + "%");
+  log("TEXTO", "Digitando: " + texto.substring(0, 40) + (texto.length > 40 ? "..." : ""));
+  
+  // Modo instantaneo - digita tudo de uma vez
+  if (speed.instant) {
+    const escaped = texto.replace(/'/g, "'\\''");
+    await adb("shell \"am broadcast -a ADB_INPUT_TEXT --es msg '" + escaped + "'\"");
+    return;
+  }
+  
+  // Modo humano - digita LETRA POR LETRA
+  // Usa Array.from para respeitar emojis (que sao multiplos code points)
+  const caracteres = Array.from(texto);
+  
+  for (let i = 0; i < caracteres.length; i++) {
+    const c = caracteres[i];
+    
+    // Simula erro humano ocasional (apenas para letras)
+    if (/[a-zA-Z]/.test(c) && Math.random() * 100 < erroChance) {
+      await digitarCaractere("x");
+      await sleep(100);
+      await adb("shell input keyevent 67"); // backspace
+      await sleep(150);
+    }
+    
+    // Digita o caractere
+    await digitarCaractere(c);
+    
+    // Delay humanizado
+    let delay = delayMin + Math.random() * (delayMax - delayMin);
+    
+    // Espaco - pausa maior entre palavras
+    if (c === " ") {
+      delay = delay * 2 + Math.random() * 200;
+    }
+    
+    await sleep(delay);
+  }
+}
+
+// =======================================================
+// ABRIR CONVERSA
+// =======================================================
+
+async function abrirConversa(phone, app) {
+  const appPackage = app || DEFAULT_APP;
+  await adb('shell am start -a android.intent.action.VIEW -d "https://api.whatsapp.com/send?phone=' + phone + '" ' + appPackage);
+}
+
+// =======================================================
+// ENVIAR MENSAGEM
+// =======================================================
+
+async function ativarADBKeyboard() {
+  try {
+    await adb("shell ime set com.android.adbkeyboard/.AdbIME");
+    log("KEYBOARD", "ADBKeyboard ativado");
+  } catch (e) {
+    log("WARN", "Nao foi possivel ativar ADBKeyboard: " + e.message);
+  }
+}
+
+async function sendMsg(phone, msg, devicePhone, app, speed) {
+  const appPackage = app || DEFAULT_APP;
+  log("MSG", "Enviando para " + phone);
+  log("APP", appPackage);
+  
+  // 0. Garante que ADBKeyboard esta ativo
+  await ativarADBKeyboard();
+  
+  // 1. Abre conversa
+  await abrirConversa(phone, appPackage);
+  await sleep(3000);
+  
+  // 2. Double tap no campo de texto
+  await adb("shell input tap 1345 1006");
+  await sleep(300);
+  await adb("shell input tap 1345 1006");
+  await sleep(1000);
+  
+  // 3. Digita humanizado
+  await digitarHumano(msg, speed);
+  await sleep(600);
+  
+  // 4. Envia
+  log("SEND", "Enviando...");
+  await adb("shell input keyevent 66");
+  await sleep(1000);
+  
+  // 5. Volta para conversa do dispositivo
+  if (devicePhone) {
+    log("BACK", "Abrindo conversa dispositivo (" + devicePhone + ")...");
+    await abrirConversa(devicePhone, appPackage);
+    await sleep(1000);
+  }
+  
+  log("OK", "Enviado para " + phone);
+  return { sent: true, type: "message", phone, app: appPackage };
+}
+
+// =======================================================
+// ENVIAR IMAGEM
+// =======================================================
+
+async function sendImage(phone, imageX, imageY, caption, viewonce, devicePhone, app, speed) {
+  const appPackage = app || DEFAULT_APP;
+  const hasCaption = caption && caption.trim().length > 0;
+  const isViewOnce = viewonce === true;
+  
+  log("IMG", "Enviando imagem para " + phone);
+  log("APP", appPackage);
+  log("COORDS", "Imagem: (" + imageX + ", " + imageY + ")");
+  if (hasCaption) log("CAPTION", "Legenda: " + caption.substring(0, 30) + (caption.length > 30 ? "..." : ""));
+  if (isViewOnce) log("VIEWONCE", "Visualizacao unica: ATIVADA");
+  
+  // 0. Garante que ADBKeyboard esta ativo (para legenda)
+  if (hasCaption) {
+    await ativarADBKeyboard();
+  }
+  
+  // 1. Abre conversa
+  await abrirConversa(phone, appPackage);
+  await sleep(3000);
+  
+  // 2. Clica no botao anexo
+  log("ANEXO", "Abrindo anexo...");
+  await adb("shell input tap 508 1465");
+  await sleep(1500);
+  
+  // 3. Clica no icone galeria
+  log("GALERIA", "Abrindo galeria...");
+  await adb("shell input tap 440 961");
+  await sleep(2000);
+  
+  // 4. Clica no botao Recentes
+  log("RECENTES", "Clicando em Recentes...");
+  await adb("shell input tap 361 794");
+  await sleep(1500);
+  
+  // 5. Clica em Downloads
+  log("DOWNLOADS", "Clicando em Downloads...");
+  await adb("shell input tap 340 1250");
+  await sleep(2000);
+  
+  // 6. Seleciona a imagem pelas coordenadas
+  log("SELECT", "Selecionando imagem...");
+  await adb("shell input tap " + imageX + " " + imageY);
+  await sleep(2000);
+  
+  // 7. Se tiver legenda, clica no campo e digita
+  if (hasCaption) {
+    log("LEGENDA", "Clicando no campo de legenda...");
+    await adb("shell input tap 175 1454");
+    await sleep(1000);
+    
+    log("LEGENDA", "Digitando legenda...");
+    await digitarHumano(caption, speed);
+    await sleep(500);
+  }
+  
+  // 8. Se viewonce, clica no botao de visualizacao unica
+  if (isViewOnce) {
+    log("VIEWONCE", "Ativando visualizacao unica...");
+    await adb("shell input tap 572 1426");
+    await sleep(1000);
+  }
+  
+  // 9. Clica em enviar
+  log("SEND", "Enviando...");
+  await adb("shell input tap 658 1455");
+  await sleep(2000);
+  
+  // 10. Volta para conversa do dispositivo
+  if (devicePhone) {
+    log("BACK", "Abrindo conversa dispositivo (" + devicePhone + ")...");
+    await abrirConversa(devicePhone, appPackage);
+    await sleep(1000);
+  }
+  
+  log("OK", "Imagem enviada para " + phone);
+  return { sent: true, type: "image", phone, imageX, imageY, caption: caption || "", viewonce: isViewOnce, app: appPackage };
+}
+
+// =======================================================
+// LOOP PRINCIPAL
+// =======================================================
+
+async function loop() {
+  if (busy || shuttingDown) return;
+  const task = await pullTask();
+  if (!task) return;
+  
+  busy = true;
+  currentTaskId = task.id;
+  let success = false, result = null, lastError = null;
+  
+  const { devicePhone, app, speed } = task.payload || {};
+  
+  for (let i = 1; i <= retry_max; i++) {
+    try {
+      log("TRY", "Tentativa " + i + "/" + retry_max);
+      
+      switch (task.action) {
+        case "send_message":
+        case "send_text":
+          result = await sendMsg(
+            task.payload.phone,
+            task.payload.message || task.payload.text,
+            devicePhone,
+            app,
+            speed
+          );
+          break;
+          
+        case "send_image":
+          const imgX = task.payload.imageX;
+          const imgY = task.payload.imageY;
+          const caption = task.payload.caption || "";
+          const viewonce = task.payload.viewonce || false;
+          if (!imgX || !imgY) throw new Error("Payload precisa ter imageX e imageY");
+          result = await sendImage(task.payload.phone, imgX, imgY, caption, viewonce, devicePhone, app, speed);
+          break;
+          
+        default:
+          throw new Error("Action desconhecida: " + task.action);
+      }
+      
+      success = true;
+      break;
+    } catch (err) {
+      lastError = err;
+      log("ERR", "Erro: " + err.message);
+      if (i < retry_max) await sleep(2000);
+    }
+
+  }
+  
+  if (success) await reportSuccess(task.id, result);
+  else await reportFailure(task.id, { message: lastError?.message }, false);
+  
+  busy = false;
+  currentTaskId = null;
+}
+
+// =======================================================
+// GRACEFUL SHUTDOWN
+// =======================================================
+process.on('SIGINT', async () => {
+  log("STOP", "Recebido SIGINT...");
+  shuttingDown = true;
+  if (busy) {
+    log("WAIT", "Aguardando task atual terminar...");
+    const startTime = Date.now();
+    while (busy && (Date.now() - startTime < 30000)) {
+      await sleep(500);
+    }
+    if (busy && currentTaskId) {
+      log("WARN", "Task nao terminou a tempo, forcando falha.");
+      await reportFailure(currentTaskId, { message: "Worker shutdown" }, false);
+    }
+  }
+  log("BYE", "Worker encerrado com seguranca!");
+  process.exit(0);
+});
+
+// =======================================================
+// INICIALIZACAO
+// =======================================================
+
+console.log("");
+console.log("========================================");
+console.log("       ZAP WORKER - ADB WHATSAPP       ");
+console.log("========================================");
+console.log("  Device ID:    " + device_id);
+console.log("  ADB Device:   " + adb_device);
+console.log("  Dispatcher:   " + dispatcher_url);
+console.log("  Default App:  " + DEFAULT_APP);
+console.log("========================================");
+console.log("");
+
+try {
+  await axios.get(dispatcher_url + "/health", { timeout: 5000 });
+  log("OK", "Conectado ao Dispatcher");
+} catch (err) {
+  log("X", "Dispatcher offline: " + err.message);
+  process.exit(1);
+}
+
+try {
+  const devices = await adb("devices");
+  if (devices.includes(adb_device)) log("OK", "ADB: " + adb_device);
+  else log("WARN", "Device " + adb_device + " nao encontrado");
+} catch (err) {
+  log("WARN", "ADB erro: " + err.message);
+}
+
+log("RUN", "Aguardando tasks...");
+console.log("");
+
+setInterval(loop, poll_interval_ms);
+setInterval(sendHeartbeat, 30000); // Envia info do device a cada 30s
+sendHeartbeat(); // Envia imediatamente ao iniciar
+WORKEREOF
+
+echo ""
+echo "Worker atualizado! Iniciando..."
+echo ""
+
+# Inicia em foreground para ver os logs
+node worker.js

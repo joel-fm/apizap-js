@@ -1,0 +1,15 @@
+{
+  "deviceId": "device_001",
+  "action": "send_message",
+  "payload": {
+    "phone": "5516974069851",
+    "message": "Ola! Teste do sistema com velocidade configurada!",
+    "devicePhone": "5516999999999",
+    "app": "com.whatsapp.w4b",
+    "speed": {
+      "min": 100,
+      "max": 300,
+      "errorChance": 5
+    }
+  }
+}

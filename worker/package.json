@@ -1,0 +1,14 @@
+{
+  "name": "zap-worker",
+  "version": "1.0.0",
+  "description": "Worker ADB para WhatsApp - 1 por device",
+  "main": "worker.js",
+  "type": "module",
+  "scripts": {
+    "start": "node worker.js"
+  },
+  "dependencies": {
+    "axios": "^1.6.7"
+  }
+}
+

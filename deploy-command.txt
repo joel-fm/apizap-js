@@ -1,0 +1,278 @@
+mkdir -p /opt/adb-jon-js/src/services /opt/adb-jon-js/src/routes && cd /opt/adb-jon-js && cat > package.json << 'PKGEOF'
+{
+  "name": "adb-whatsapp-dispatcher",
+  "version": "1.0.0",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "dependencies": {
+    "express": "^4.18.2",
+    "ioredis": "^5.3.2",
+    "uuid": "^9.0.0",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5"
+  }
+}
+PKGEOF
+
+cat > Dockerfile << 'DKEOF'
+FROM node:18-alpine
+WORKDIR /app
+COPY package*.json ./
+RUN npm ci --only=production
+COPY . .
+EXPOSE 3000
+CMD ["npm", "start"]
+DKEOF
+
+cat > docker-compose.yml << 'DCEOF'
+version: '3.8'
+services:
+  dispatcher:
+    build: .
+    container_name: adb-dispatcher
+    ports:
+      - "3000:3000"
+    environment:
+      - PORT=3000
+      - REDIS_HOST=redis
+      - REDIS_PORT=6379
+    depends_on:
+      - redis
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    container_name: adb-redis
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    command: redis-server --appendonly yes
+    restart: unless-stopped
+  redis-commander:
+    image: rediscommander/redis-commander:latest
+    container_name: adb-redis-commander
+    environment:
+      - REDIS_HOSTS=local:redis:6379
+    ports:
+      - "8081:8081"
+    depends_on:
+      - redis
+    restart: unless-stopped
+volumes:
+  redis_data:
+DCEOF
+
+cat > src/server.js << 'SRVEOF'
+require('dotenv').config();
+const express = require('express');
+const cors = require('cors');
+const taskRoutes = require('./routes/task');
+const deviceManager = require('./services/deviceManager');
+const queue = require('./services/queue');
+const app = express();
+const PORT = process.env.PORT || 3000;
+app.use(cors());
+app.use(express.json());
+app.use('/task', taskRoutes);
+app.get('/health', (req, res) => {
+  res.json({ status: 'ok', timestamp: new Date().toISOString(), service: 'dispatcher' });
+});
+app.get('/status', async (req, res) => {
+  try {
+    const devices = deviceManager.getAllDevices();
+    const queues = {};
+    for (const deviceId of Object.keys(devices)) {
+      queues[deviceId] = { pending: await queue.getQueueLength(deviceId), device: devices[deviceId] };
+    }
+    res.json({ status: 'ok', devices: queues, timestamp: new Date().toISOString() });
+  } catch (error) { res.status(500).json({ error: error.message }); }
+});
+async function start() {
+  try {
+    await queue.connect();
+    app.listen(PORT, '0.0.0.0', () => {
+      console.log('🚀 Dispatcher rodando na porta ' + PORT);
+    });
+  } catch (error) { console.error('❌ Erro ao iniciar:', error); process.exit(1); }
+}
+start();
+SRVEOF
+
+cat > src/services/queue.js << 'QEOF'
+const Redis = require('ioredis');
+const { v4: uuidv4 } = require('uuid');
+let redis = null;
+const KEYS = {
+  QUEUE: (deviceId) => `queue:${deviceId}`,
+  TASK: (taskId) => `task:${taskId}`,
+  PROCESSING: (deviceId) => `processing:${deviceId}`,
+};
+async function connect() {
+  redis = new Redis({ host: process.env.REDIS_HOST || 'redis', port: process.env.REDIS_PORT || 6379, retryStrategy: (times) => Math.min(times * 50, 2000) });
+  return new Promise((resolve, reject) => {
+    redis.on('connect', () => { console.log('📦 Conectado ao Redis'); resolve(); });
+    redis.on('error', (err) => reject(err));
+  });
+}
+async function addTask(deviceId, taskData) {
+  const taskId = uuidv4();
+  const task = { id: taskId, deviceId, ...taskData, status: 'pending', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  await redis.rpush(KEYS.QUEUE(deviceId), taskId);
+  return task;
+}
+async function getNextTask(deviceId) {
+  const processingTaskId = await redis.get(KEYS.PROCESSING(deviceId));
+  if (processingTaskId) {
+    const processingTask = await redis.get(KEYS.TASK(processingTaskId));
+    if (processingTask) return { task: null, reason: 'device_busy', currentTask: JSON.parse(processingTask) };
+  }
+  const taskId = await redis.lpop(KEYS.QUEUE(deviceId));
+  if (!taskId) return { task: null, reason: 'queue_empty' };
+  const taskData = await redis.get(KEYS.TASK(taskId));
+  if (!taskData) return { task: null, reason: 'task_not_found' };
+  const task = JSON.parse(taskData);
+  task.status = 'processing'; task.startedAt = new Date().toISOString(); task.updatedAt = new Date().toISOString();
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  await redis.set(KEYS.PROCESSING(deviceId), taskId);
+  return { task };
+}
+async function completeTask(taskId, result = {}) {
+  const taskData = await redis.get(KEYS.TASK(taskId));
+  if (!taskData) return { success: false, reason: 'task_not_found' };
+  const task = JSON.parse(taskData);
+  task.status = 'completed'; task.result = result; task.completedAt = new Date().toISOString(); task.updatedAt = new Date().toISOString();
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  await redis.del(KEYS.PROCESSING(task.deviceId));
+  return { success: true, task };
+}
+async function failTask(taskId, error = {}, requeue = false) {
+  const taskData = await redis.get(KEYS.TASK(taskId));
+  if (!taskData) return { success: false, reason: 'task_not_found' };
+  const task = JSON.parse(taskData);
+  task.status = 'failed'; task.error = error; task.failedAt = new Date().toISOString(); task.updatedAt = new Date().toISOString();
+  task.retryCount = (task.retryCount || 0) + 1;
+  await redis.del(KEYS.PROCESSING(task.deviceId));
+  if (requeue && task.retryCount < 3) {
+    task.status = 'pending';
+    await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+    await redis.lpush(KEYS.QUEUE(task.deviceId), taskId);
+    return { success: true, task, requeued: true };
+  }
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  return { success: true, task, requeued: false };
+}
+async function getQueueLength(deviceId) { return await redis.llen(KEYS.QUEUE(deviceId)); }
+async function getTask(taskId) { const d = await redis.get(KEYS.TASK(taskId)); return d ? JSON.parse(d) : null; }
+async function getPendingTasks(deviceId) {
+  const taskIds = await redis.lrange(KEYS.QUEUE(deviceId), 0, -1);
+  const tasks = [];
+  for (const taskId of taskIds) { const t = await getTask(taskId); if (t) tasks.push(t); }
+  return tasks;
+}
+module.exports = { connect, addTask, getNextTask, completeTask, failTask, getQueueLength, getTask, getPendingTasks };
+QEOF
+
+cat > src/services/deviceManager.js << 'DMEOF'
+const devices = {};
+const DEVICE_STATUS = { IDLE: 'idle', BUSY: 'busy', OFFLINE: 'offline', ERROR: 'error' };
+function registerDevice(deviceId, info = {}) {
+  devices[deviceId] = { id: deviceId, status: DEVICE_STATUS.IDLE, lastSeen: new Date().toISOString(), registeredAt: devices[deviceId]?.registeredAt || new Date().toISOString(), ...info };
+  return devices[deviceId];
+}
+function updateDeviceStatus(deviceId, status) {
+  if (!devices[deviceId]) registerDevice(deviceId);
+  devices[deviceId].status = status; devices[deviceId].lastSeen = new Date().toISOString();
+  return devices[deviceId];
+}
+function heartbeat(deviceId, info = {}) {
+  if (!devices[deviceId]) registerDevice(deviceId, info);
+  devices[deviceId].lastSeen = new Date().toISOString();
+  devices[deviceId] = { ...devices[deviceId], ...info };
+  return devices[deviceId];
+}
+function getDevice(deviceId) { return devices[deviceId] || null; }
+function getAllDevices() { return { ...devices }; }
+function isDeviceAvailable(deviceId) { const d = devices[deviceId]; if (!d) return true; return d.status === DEVICE_STATUS.IDLE; }
+function removeDevice(deviceId) { delete devices[deviceId]; }
+module.exports = { DEVICE_STATUS, registerDevice, updateDeviceStatus, heartbeat, getDevice, getAllDevices, isDeviceAvailable, removeDevice };
+DMEOF
+
+cat > src/routes/task.js << 'RTEOF'
+const express = require('express');
+const router = express.Router();
+const queue = require('../services/queue');
+const deviceManager = require('../services/deviceManager');
+router.post('/', async (req, res) => {
+  try {
+    const { deviceId, action, payload, priority, callbackUrl, metadata } = req.body;
+    if (!deviceId) return res.status(400).json({ error: 'deviceId obrigatorio' });
+    if (!action) return res.status(400).json({ error: 'action obrigatorio' });
+    deviceManager.registerDevice(deviceId);
+    const task = await queue.addTask(deviceId, { action, payload: payload || {}, priority: priority || 'normal', callbackUrl, metadata: metadata || {} });
+    console.log('📥 Task ' + task.id + ' adicionada para ' + deviceId);
+    res.status(201).json({ success: true, task: { id: task.id, deviceId: task.deviceId, action: task.action, status: task.status, createdAt: task.createdAt }, queuePosition: await queue.getQueueLength(deviceId) });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+router.get('/:deviceId/next', async (req, res) => {
+  try {
+    const { deviceId } = req.params;
+    deviceManager.heartbeat(deviceId);
+    const result = await queue.getNextTask(deviceId);
+    if (!result.task) return res.json({ success: true, task: null, reason: result.reason, currentTask: result.currentTask || null });
+    deviceManager.updateDeviceStatus(deviceId, deviceManager.DEVICE_STATUS.BUSY);
+    console.log('📤 Task ' + result.task.id + ' enviada para ' + deviceId);
+    res.json({ success: true, task: result.task });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+router.post('/:taskId/complete', async (req, res) => {
+  try {
+    const { taskId } = req.params;
+    const { result } = req.body;
+    const response = await queue.completeTask(taskId, result);
+    if (!response.success) return res.status(404).json({ success: false, error: response.reason });
+    deviceManager.updateDeviceStatus(response.task.deviceId, deviceManager.DEVICE_STATUS.IDLE);
+    console.log('✅ Task ' + taskId + ' completada');
+    res.json({ success: true, task: response.task });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+router.post('/:taskId/fail', async (req, res) => {
+  try {
+    const { taskId } = req.params;
+    const { error, requeue } = req.body;
+    const response = await queue.failTask(taskId, error, requeue);
+    if (!response.success) return res.status(404).json({ success: false, error: response.reason });
+    deviceManager.updateDeviceStatus(response.task.deviceId, deviceManager.DEVICE_STATUS.IDLE);
+    console.log('❌ Task ' + taskId + ' falhou' + (response.requeued ? ' (requeued)' : ''));
+    res.json({ success: true, task: response.task, requeued: response.requeued });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+router.get('/:taskId', async (req, res) => {
+  try {
+    const { taskId } = req.params;
+    if (!taskId.includes('-')) return res.status(400).json({ error: 'Use GET /task/:deviceId/next' });
+    const task = await queue.getTask(taskId);
+    if (!task) return res.status(404).json({ success: false, error: 'Task nao encontrada' });
+    res.json({ success: true, task });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+router.get('/:deviceId/pending', async (req, res) => {
+  try {
+    const { deviceId } = req.params;
+    const tasks = await queue.getPendingTasks(deviceId);
+    res.json({ success: true, deviceId, count: tasks.length, tasks });
+  } catch (error) { console.error('❌ Erro:', error); res.status(500).json({ error: error.message }); }
+});
+module.exports = router;
+RTEOF
+
+echo "✅ Arquivos criados! Subindo Docker..."
+docker compose up -d --build
+
+echo ""
+echo "⏳ Aguardando containers..."
+sleep 10
+docker compose ps
+echo ""
+echo "🎉 Pronto! API em http://192.168.10.61:3000"
+

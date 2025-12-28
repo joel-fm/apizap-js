@@ -1,0 +1,11 @@
+{
+  "device_id": "device_001",
+  "adb_device": "10.10.10.2:5555",
+  "webhook_url": "https://webhook_1.zapsafe.online/webhook/notifications",
+  "poll_interval_ms": 3000,
+  "apps_to_monitor": [
+    "com.whatsapp",
+    "com.whatsapp.w4b"
+  ]
+}
+
