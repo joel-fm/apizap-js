@@ -1,9 +1,11 @@
 version: '3.8'
 
 services:
-  # Dispatcher - API principal
+  # ============================================
+  # DISPATCHER - API Principal
+  # ============================================
   dispatcher:
-    build: .
+    image: jsjoel/adb-whatsapp-dispatcher:latest
     container_name: adb-dispatcher
     ports:
       - "3000:3000"
@@ -12,13 +14,28 @@ services:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
       - NODE_ENV=production
+      - TZ=America/Sao_Paulo
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - adb-network
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Redis - Fila e estado
+  # ============================================
+  # REDIS - Fila e Estado
+  # ============================================
   redis:
     image: redis:7-alpine
     container_name: adb-redis
@@ -26,29 +43,54 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
     restart: unless-stopped
     networks:
       - adb-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
-  # Redis Commander - Interface web para visualizar Redis (opcional)
+  # ============================================
+  # REDIS COMMANDER - Interface Web (opcional)
+  # Acesse: http://localhost:8081
+  # ============================================
   redis-commander:
     image: rediscommander/redis-commander:latest
     container_name: adb-redis-commander
     environment:
       - REDIS_HOSTS=local:redis:6379
+      - HTTP_USER=admin
+      - HTTP_PASSWORD=admin123
     ports:
       - "8081:8081"
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     restart: unless-stopped
     networks:
       - adb-network
+    profiles:
+      - tools
 
+# ============================================
+# VOLUMES
+# ============================================
+volumes:
+  redis_data:
+    driver: local
+
+# ============================================
+# NETWORKS
+# ============================================
 networks:
   adb-network:
     driver: bridge
-
-volumes:
-  redis_data:
-
