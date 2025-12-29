@@ -9,6 +9,26 @@ const KEYS = {
   TASK: (taskId) => `task:${taskId}`,                 // Dados da task
   PROCESSING: (deviceId) => `processing:${deviceId}`, // Task atual em processamento
   PAUSED: (deviceId) => `paused:${deviceId}`,         // Flag de pausa da fila
+  
+  // Contadores de estatísticas
+  STATS_TODAY: (deviceId) => `stats:${deviceId}:${getTodayKey()}`,  // Estatísticas do dia
+  STATS_TOTAL: (deviceId) => `stats:${deviceId}:total`,             // Estatísticas totais
+};
+
+// Helper para gerar chave do dia atual
+function getTodayKey() {
+  const now = new Date();
+  return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+}
+
+// =======================================================
+// TTL CONFIGURATION - Evita acúmulo de memória no Redis
+// =======================================================
+const TTL = {
+  TASK_PENDING: 86400,      // 24 horas para tasks pendentes
+  TASK_COMPLETED: 3600,     // 1 hora para tasks completas
+  TASK_FAILED: 7200,        // 2 horas para tasks com falha
+  PROCESSING_LOCK: 300,     // 5 minutos para lock de processamento
 };
 
 /**
@@ -47,8 +67,8 @@ async function addTask(deviceId, taskData) {
     updatedAt: new Date().toISOString()
   };
 
-  // Salva os dados da task
-  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  // Salva os dados da task COM TTL (24h para pendentes)
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_PENDING);
   
   // Adiciona na fila do device (RPUSH = fim da fila)
   await redis.rpush(KEYS.QUEUE(deviceId), taskId);
@@ -100,11 +120,12 @@ async function getNextTask(deviceId) {
   task.startedAt = new Date().toISOString();
   task.updatedAt = new Date().toISOString();
 
-  // Atualiza o status da task
-  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  // Atualiza o status da task (mantém TTL de 24h durante processamento)
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_PENDING);
   
-  // Marca como em processamento
-  await redis.set(KEYS.PROCESSING(deviceId), taskId);
+  // Marca como em processamento COM TTL de 5 minutos
+  // Se worker morrer, o lock expira automaticamente
+  await redis.set(KEYS.PROCESSING(deviceId), taskId, 'EX', TTL.PROCESSING_LOCK);
 
   return { task };
 }
@@ -124,8 +145,8 @@ async function completeTask(taskId, result = {}) {
   task.completedAt = new Date().toISOString();
   task.updatedAt = new Date().toISOString();
 
-  // Atualiza a task
-  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  // Atualiza a task COM TTL reduzido (1h para completas)
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_COMPLETED);
   
   // Remove do processamento
   await redis.del(KEYS.PROCESSING(task.deviceId));
@@ -155,13 +176,15 @@ async function failTask(taskId, error = {}, requeue = false) {
   // Se for para recolocar na fila (retry)
   if (requeue && task.retryCount < 3) {
     task.status = 'pending';
-    await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+    // Requeue mantém TTL de 24h
+    await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_PENDING);
     // Recoloca no INÍCIO da fila para manter ordem
     await redis.lpush(KEYS.QUEUE(task.deviceId), taskId);
     return { success: true, task, requeued: true };
   }
 
-  await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+  // Task com falha permanente: TTL de 2h para análise
+  await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_FAILED);
   return { success: true, task, requeued: false };
 }
 
@@ -182,15 +205,23 @@ async function getTask(taskId) {
 
 /**
  * Lista todas as tasks pendentes de um device
+ * OTIMIZADO: Usa MGET para buscar todas as tasks de uma vez
  */
 async function getPendingTasks(deviceId) {
   const taskIds = await redis.lrange(KEYS.QUEUE(deviceId), 0, -1);
-  const tasks = [];
   
-  for (const taskId of taskIds) {
-    const task = await getTask(taskId);
-    if (task) tasks.push(task);
+  if (taskIds.length === 0) {
+    return [];
   }
+  
+  // MGET busca todas as tasks de uma vez (muito mais rápido!)
+  const taskKeys = taskIds.map(id => KEYS.TASK(id));
+  const tasksData = await redis.mget(taskKeys);
+  
+  // Filtra nulls (tasks que expiraram) e faz parse
+  const tasks = tasksData
+    .filter(data => data !== null)
+    .map(data => JSON.parse(data));
   
   return tasks;
 }
@@ -212,7 +243,7 @@ async function clearQueue(deviceId) {
     await redis.del(KEYS.PROCESSING(deviceId));
   }
   
-  // Marca todas as tasks como canceladas
+  // Marca todas as tasks como canceladas COM TTL de 1h
   for (const taskId of taskIds) {
     const taskData = await redis.get(KEYS.TASK(taskId));
     if (taskData) {
@@ -220,7 +251,8 @@ async function clearQueue(deviceId) {
       task.status = 'cancelled';
       task.cancelledAt = new Date().toISOString();
       task.cancelReason = 'queue_cleared';
-      await redis.set(KEYS.TASK(taskId), JSON.stringify(task));
+      // Tasks canceladas expiram em 1h
+      await redis.set(KEYS.TASK(taskId), JSON.stringify(task), 'EX', TTL.TASK_COMPLETED);
     }
   }
   
@@ -232,10 +264,18 @@ async function clearQueue(deviceId) {
 
 /**
  * Atualiza uma task existente
+ * Mantém TTL baseado no status da task
  */
 async function updateTask(task) {
   task.updatedAt = new Date().toISOString();
-  await redis.set(KEYS.TASK(task.id), JSON.stringify(task));
+  
+  // Define TTL baseado no status
+  let ttl = TTL.TASK_PENDING;
+  if (task.status === 'completed') ttl = TTL.TASK_COMPLETED;
+  else if (task.status === 'failed') ttl = TTL.TASK_FAILED;
+  else if (task.status === 'cancelled') ttl = TTL.TASK_COMPLETED;
+  
+  await redis.set(KEYS.TASK(task.id), JSON.stringify(task), 'EX', ttl);
   return task;
 }
 
@@ -275,6 +315,105 @@ async function isQueuePaused(deviceId) {
   return isPaused === '1';
 }
 
+// =======================================================
+// ESTATÍSTICAS E CONTADORES
+// =======================================================
+
+/**
+ * Incrementa contadores de sucesso para um device
+ */
+async function incrementSuccessStats(deviceId, action = 'unknown') {
+  const pipeline = redis.pipeline();
+  
+  // Contadores do dia (expiram em 48h para dar margem)
+  pipeline.hincrby(KEYS.STATS_TODAY(deviceId), 'success', 1);
+  pipeline.hincrby(KEYS.STATS_TODAY(deviceId), `success:${action}`, 1);
+  pipeline.expire(KEYS.STATS_TODAY(deviceId), 172800); // 48h
+  
+  // Contadores totais (nunca expiram)
+  pipeline.hincrby(KEYS.STATS_TOTAL(deviceId), 'success', 1);
+  pipeline.hincrby(KEYS.STATS_TOTAL(deviceId), `success:${action}`, 1);
+  
+  await pipeline.exec();
+}
+
+/**
+ * Incrementa contadores de falha para um device
+ */
+async function incrementFailStats(deviceId, action = 'unknown') {
+  const pipeline = redis.pipeline();
+  
+  // Contadores do dia
+  pipeline.hincrby(KEYS.STATS_TODAY(deviceId), 'failed', 1);
+  pipeline.hincrby(KEYS.STATS_TODAY(deviceId), `failed:${action}`, 1);
+  pipeline.expire(KEYS.STATS_TODAY(deviceId), 172800);
+  
+  // Contadores totais
+  pipeline.hincrby(KEYS.STATS_TOTAL(deviceId), 'failed', 1);
+  pipeline.hincrby(KEYS.STATS_TOTAL(deviceId), `failed:${action}`, 1);
+  
+  await pipeline.exec();
+}
+
+/**
+ * Obtém estatísticas de um device
+ */
+async function getDeviceStats(deviceId) {
+  const [todayStats, totalStats] = await Promise.all([
+    redis.hgetall(KEYS.STATS_TODAY(deviceId)),
+    redis.hgetall(KEYS.STATS_TOTAL(deviceId))
+  ]);
+  
+  return {
+    today: {
+      date: getTodayKey(),
+      success: parseInt(todayStats?.success || 0),
+      failed: parseInt(todayStats?.failed || 0),
+      total: parseInt(todayStats?.success || 0) + parseInt(todayStats?.failed || 0),
+      byAction: extractActionStats(todayStats)
+    },
+    total: {
+      success: parseInt(totalStats?.success || 0),
+      failed: parseInt(totalStats?.failed || 0),
+      total: parseInt(totalStats?.success || 0) + parseInt(totalStats?.failed || 0),
+      byAction: extractActionStats(totalStats)
+    }
+  };
+}
+
+/**
+ * Extrai estatísticas por ação de um hash
+ */
+function extractActionStats(stats) {
+  if (!stats) return {};
+  
+  const actions = {};
+  for (const [key, value] of Object.entries(stats)) {
+    if (key.includes(':')) {
+      const [status, action] = key.split(':');
+      if (!actions[action]) actions[action] = { success: 0, failed: 0 };
+      actions[action][status] = parseInt(value);
+    }
+  }
+  return actions;
+}
+
+/**
+ * Obtém estatísticas de todos os devices conhecidos
+ */
+async function getAllDevicesStats() {
+  // Busca todas as chaves de stats totais
+  const keys = await redis.keys('stats:*:total');
+  const deviceIds = keys.map(k => k.split(':')[1]);
+  
+  const allStats = {};
+  for (const deviceId of deviceIds) {
+    allStats[deviceId] = await getDeviceStats(deviceId);
+  }
+  
+  return allStats;
+}
+
 module.exports = {
   connect,
   addTask,
@@ -289,5 +428,10 @@ module.exports = {
   removeFromProcessing,
   pauseQueue,
   resumeQueue,
-  isQueuePaused
+  isQueuePaused,
+  // Novas funções de estatísticas
+  incrementSuccessStats,
+  incrementFailStats,
+  getDeviceStats,
+  getAllDevicesStats
 };

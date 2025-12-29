@@ -145,6 +145,9 @@ router.post('/:taskId/complete', async (req, res) => {
       });
     }
 
+    // Incrementa estatísticas de sucesso
+    await queue.incrementSuccessStats(response.task.deviceId, response.task.action);
+
     // Atualiza status do device para idle
     deviceManager.updateDeviceStatus(
       response.task.deviceId, 
@@ -188,6 +191,11 @@ router.post('/:taskId/fail', async (req, res) => {
         success: false, 
         error: response.reason 
       });
+    }
+
+    // Incrementa estatísticas de falha (apenas se não foi requeued)
+    if (!response.requeued) {
+      await queue.incrementFailStats(response.task.deviceId, response.task.action);
     }
 
     // Atualiza status do device para idle (ou error se preferir)
@@ -316,6 +324,79 @@ router.post('/:deviceId/resume', async (req, res) => {
 
   } catch (error) {
     console.error('❌ Erro ao retomar fila:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// =======================================================
+// ROTAS DE ESTATÍSTICAS
+// =======================================================
+
+/**
+ * GET /task/stats
+ * Retorna estatísticas de todos os devices
+ */
+router.get('/stats/all', async (req, res) => {
+  try {
+    const stats = await queue.getAllDevicesStats();
+    
+    // Calcula totais gerais
+    let totalToday = { success: 0, failed: 0 };
+    let totalAll = { success: 0, failed: 0 };
+    
+    for (const deviceStats of Object.values(stats)) {
+      totalToday.success += deviceStats.today.success;
+      totalToday.failed += deviceStats.today.failed;
+      totalAll.success += deviceStats.total.success;
+      totalAll.failed += deviceStats.total.failed;
+    }
+    
+    res.json({
+      success: true,
+      summary: {
+        today: {
+          ...totalToday,
+          total: totalToday.success + totalToday.failed,
+          successRate: totalToday.success + totalToday.failed > 0 
+            ? `${Math.round((totalToday.success / (totalToday.success + totalToday.failed)) * 100)}%` 
+            : '0%'
+        },
+        allTime: {
+          ...totalAll,
+          total: totalAll.success + totalAll.failed,
+          successRate: totalAll.success + totalAll.failed > 0 
+            ? `${Math.round((totalAll.success / (totalAll.success + totalAll.failed)) * 100)}%` 
+            : '0%'
+        }
+      },
+      devices: stats,
+      timestamp: new Date().toISOString()
+    });
+    
+  } catch (error) {
+    console.error('❌ Erro ao buscar estatísticas:', error);
+    res.status(500).json({ error: error.message });
+  }
+});
+
+/**
+ * GET /task/stats/:deviceId
+ * Retorna estatísticas de um device específico
+ */
+router.get('/stats/:deviceId', async (req, res) => {
+  try {
+    const { deviceId } = req.params;
+    const stats = await queue.getDeviceStats(deviceId);
+    
+    res.json({
+      success: true,
+      deviceId,
+      stats,
+      timestamp: new Date().toISOString()
+    });
+    
+  } catch (error) {
+    console.error('❌ Erro ao buscar estatísticas do device:', error);
     res.status(500).json({ error: error.message });
   }
 });

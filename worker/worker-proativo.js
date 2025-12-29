@@ -29,6 +29,156 @@ const MAX_CONSECUTIVE_ERRORS = 5;
 const WEBHOOK_WHATSAPP_OFFLINE = "https://webhook_1.zapsafe.online/webhook/whts-erro-worker1";
 
 // =======================================================
+// POLLING ADAPTATIVO - Reduz requests quando fila vazia
+// =======================================================
+let consecutiveEmptyPolls = 0;
+let currentPollInterval = poll_interval_ms;
+let pollTimeoutId = null;
+
+const POLL_CONFIG = {
+  min: 1000,           // Mínimo: 1s (quando tem tasks)
+  normal: poll_interval_ms, // Normal: valor do config (1.5s)
+  slow: 5000,          // Lento: 5s (após 10 polls vazios)
+  verySlow: 10000,     // Muito lento: 10s (após 30 polls vazios)
+  idle: 15000,         // Idle: 15s (após 60 polls vazios - ~1.5 min)
+  
+  // Thresholds para mudar de velocidade
+  slowAfter: 10,       // Polls vazios para ir para slow
+  verySlowAfter: 30,   // Polls vazios para ir para very slow  
+  idleAfter: 60,       // Polls vazios para ir para idle
+};
+
+function updatePollInterval(hasTask) {
+  if (hasTask) {
+    // Se recebeu task, volta para polling rápido
+    if (consecutiveEmptyPolls > 0) {
+      log("POLL", `📈 Voltando para polling rápido (tinha ${consecutiveEmptyPolls} polls vazios)`);
+    }
+    consecutiveEmptyPolls = 0;
+    currentPollInterval = POLL_CONFIG.min;
+  } else {
+    consecutiveEmptyPolls++;
+    
+    // Ajusta intervalo baseado em quantos polls vazios
+    const oldInterval = currentPollInterval;
+    
+    if (consecutiveEmptyPolls >= POLL_CONFIG.idleAfter) {
+      currentPollInterval = POLL_CONFIG.idle;
+    } else if (consecutiveEmptyPolls >= POLL_CONFIG.verySlowAfter) {
+      currentPollInterval = POLL_CONFIG.verySlow;
+    } else if (consecutiveEmptyPolls >= POLL_CONFIG.slowAfter) {
+      currentPollInterval = POLL_CONFIG.slow;
+    } else {
+      currentPollInterval = POLL_CONFIG.normal;
+    }
+    
+    // Log apenas quando muda de intervalo
+    if (currentPollInterval !== oldInterval) {
+      log("POLL", `📉 Fila vazia (${consecutiveEmptyPolls}x) - polling a cada ${currentPollInterval/1000}s`);
+    }
+  }
+  
+  return currentPollInterval;
+}
+
+// Função para agendar próximo poll com intervalo adaptativo
+function scheduleNextPoll() {
+  if (shuttingDown) return;
+  
+  if (pollTimeoutId) {
+    clearTimeout(pollTimeoutId);
+  }
+  
+  pollTimeoutId = setTimeout(async () => {
+    await loop();
+    scheduleNextPoll();
+  }, currentPollInterval);
+}
+
+// =======================================================
+// MÉTRICAS LOCAIS - Estatísticas do Worker
+// =======================================================
+const metrics = {
+  // Contadores
+  tasksProcessed: 0,
+  tasksSuccess: 0,
+  tasksFailed: 0,
+  
+  // Por tipo de ação
+  byAction: {},
+  
+  // Tempos (em ms)
+  totalProcessingTime: 0,
+  lastTaskDuration: 0,
+  
+  // Sessão
+  startTime: Date.now(),
+  lastTaskAt: null,
+  
+  // Erros
+  lastError: null,
+  errorCount: 0,
+};
+
+function trackTaskStart() {
+  metrics.lastTaskStartTime = Date.now();
+}
+
+function trackTaskEnd(action, success, error = null) {
+  const duration = Date.now() - (metrics.lastTaskStartTime || Date.now());
+  
+  metrics.tasksProcessed++;
+  metrics.totalProcessingTime += duration;
+  metrics.lastTaskDuration = duration;
+  metrics.lastTaskAt = new Date().toISOString();
+  
+  if (success) {
+    metrics.tasksSuccess++;
+  } else {
+    metrics.tasksFailed++;
+    metrics.errorCount++;
+    metrics.lastError = {
+      message: error?.message || 'Unknown',
+      at: new Date().toISOString()
+    };
+  }
+  
+  // Contagem por ação
+  if (!metrics.byAction[action]) {
+    metrics.byAction[action] = { success: 0, failed: 0, totalTime: 0 };
+  }
+  metrics.byAction[action].totalTime += duration;
+  if (success) {
+    metrics.byAction[action].success++;
+  } else {
+    metrics.byAction[action].failed++;
+  }
+}
+
+function getMetricsSummary() {
+  const uptime = Math.round((Date.now() - metrics.startTime) / 1000);
+  const avgTime = metrics.tasksProcessed > 0 
+    ? Math.round(metrics.totalProcessingTime / metrics.tasksProcessed) 
+    : 0;
+  const successRate = metrics.tasksProcessed > 0 
+    ? Math.round((metrics.tasksSuccess / metrics.tasksProcessed) * 100) 
+    : 0;
+  
+  return {
+    uptime: `${Math.floor(uptime / 3600)}h ${Math.floor((uptime % 3600) / 60)}m`,
+    tasksProcessed: metrics.tasksProcessed,
+    tasksSuccess: metrics.tasksSuccess,
+    tasksFailed: metrics.tasksFailed,
+    successRate: `${successRate}%`,
+    avgProcessingTime: `${avgTime}ms`,
+    lastTaskDuration: `${metrics.lastTaskDuration}ms`,
+    byAction: metrics.byAction,
+    pollInterval: `${currentPollInterval}ms`,
+    consecutiveEmptyPolls
+  };
+}
+
+// =======================================================
 // CONFIGURACOES DE HUMANIZACAO (ANTI-BAN)
 // =======================================================
 const HUMAN_CONFIG = {
@@ -445,7 +595,13 @@ async function getDeviceInfo() {
 async function sendHeartbeat() {
   try {
     const deviceInfo = await getDeviceInfo();
-    await axios.post(dispatcher_url + "/device/" + device_id + "/heartbeat", { deviceInfo, busy, currentTaskId }, { timeout: 5000 });
+    const workerMetrics = getMetricsSummary();
+    await axios.post(dispatcher_url + "/device/" + device_id + "/heartbeat", { 
+      deviceInfo, 
+      busy, 
+      currentTaskId,
+      metrics: workerMetrics  // Envia métricas junto com heartbeat
+    }, { timeout: 5000 });
   } catch {}
 }
 
@@ -1252,7 +1408,7 @@ async function reportarWhatsAppOffline(reason) {
 }
 
 // =======================================================
-// LOOP PRINCIPAL COM VERIFICACAO PROATIVA
+// LOOP PRINCIPAL COM VERIFICACAO PROATIVA E POLLING ADAPTATIVO
 // =======================================================
 
 async function loop() {
@@ -1267,10 +1423,18 @@ async function loop() {
   }
   
   const task = await pullTask();
+  
+  // *** POLLING ADAPTATIVO - ajusta intervalo baseado se tem task ou não ***
+  updatePollInterval(!!task);
+  
   if (!task) return;
   
   busy = true; 
   currentTaskId = task.id;
+  
+  // *** INICIA TRACKING DE MÉTRICAS ***
+  trackTaskStart();
+  
   // *** SETA COORDENADAS DA TASK ***
   currentTaskCoords = task.coords || {};
   if (Object.keys(currentTaskCoords).length > 0) {
@@ -1354,9 +1518,14 @@ async function loop() {
   }
   
   if (success) {
+    // Registra métricas de sucesso
+    trackTaskEnd(task.action, true);
     await reportSuccess(task.id, result);
     consecutiveErrors = 0;
+    log("STATS", `📊 ${metrics.tasksSuccess}/${metrics.tasksProcessed} (${Math.round(metrics.tasksSuccess/metrics.tasksProcessed*100)}%) | Última: ${metrics.lastTaskDuration}ms`);
   } else {
+    // Registra métricas de falha
+    trackTaskEnd(task.action, false, lastError);
     await reportFailure(task.id, { message: lastError?.message }, false);
     consecutiveErrors++;
     log("WARN", "Erros consecutivos: " + consecutiveErrors + "/" + MAX_CONSECUTIVE_ERRORS);
@@ -1391,6 +1560,12 @@ process.on('SIGINT', async () => {
   log("STOP", "Encerrando..."); 
   shuttingDown = true;
   
+  // Para o polling adaptativo
+  if (pollTimeoutId) {
+    clearTimeout(pollTimeoutId);
+    pollTimeoutId = null;
+  }
+  
   if (busy) { 
     log("WAIT", "Aguardando task..."); 
     const s = Date.now(); 
@@ -1405,6 +1580,12 @@ process.on('SIGINT', async () => {
 process.on('SIGTERM', async () => {
   log("STOP", "SIGTERM recebido..."); 
   shuttingDown = true;
+  
+  // Para o polling adaptativo
+  if (pollTimeoutId) {
+    clearTimeout(pollTimeoutId);
+    pollTimeoutId = null;
+  }
   
   if (busy) { 
     log("WAIT", "Aguardando task..."); 
@@ -1458,6 +1639,38 @@ log("SCREEN", "Detectando resolucao...");
 await detectarResolucao();
 log("INFO", `Coordenadas serao calculadas para ${screenWidth}x${screenHeight}`);
 
+// =======================================================
+// VERIFICA ADB KEYBOARD (importante para digitação rápida)
+// =======================================================
+try {
+  const packages = await adb("shell pm list packages | grep -i adb");
+  const hasAdbKeyboard = packages.toLowerCase().includes("adbkeyboard") || 
+                         packages.toLowerCase().includes("com.android.adbkeyboard");
+  
+  if (hasAdbKeyboard) {
+    log("OK", "ADB Keyboard instalado ✓");
+    
+    // Verifica se está habilitado como IME
+    const imeList = await adb("shell ime list -s");
+    const isAdbKeyboardEnabled = imeList.toLowerCase().includes("adbkeyboard");
+    
+    if (isAdbKeyboardEnabled) {
+      log("OK", "ADB Keyboard habilitado como teclado ✓");
+    } else {
+      log("WARN", "⚠️ ADB Keyboard instalado mas NÃO habilitado!");
+      log("WARN", "   Execute: adb shell ime enable com.android.adbkeyboard/.AdbIME");
+      log("WARN", "   Depois:  adb shell ime set com.android.adbkeyboard/.AdbIME");
+    }
+  } else {
+    log("WARN", "⚠️ ADB Keyboard NÃO instalado!");
+    log("WARN", "   A digitação será LENTA (caractere por caractere)");
+    log("WARN", "   Instale: https://github.com/nicnocquee/ADBKeyboard");
+    log("WARN", "   APK: adb install ADBKeyboard.apk");
+  }
+} catch (err) {
+  log("WARN", "Não foi possível verificar ADB Keyboard: " + err.message);
+}
+
 // Verificacao inicial do WhatsApp
 log("CHECK", "Verificando WhatsApp na inicializacao...");
 const initialCheck = await verificarTelaWhatsApp();
@@ -1468,7 +1681,12 @@ if (!initialCheck.ok) {
 }
 
 log("RUN", "Aguardando tasks...\n");
-setInterval(loop, poll_interval_ms);
+log("POLL", `Polling adaptativo ativo: ${POLL_CONFIG.min/1000}s -> ${POLL_CONFIG.idle/1000}s`);
+
+// Usa polling adaptativo em vez de setInterval fixo
+scheduleNextPoll();
+
+// Heartbeat continua fixo a cada 30s
 setInterval(sendHeartbeat, 30000);
 sendHeartbeat();
 
